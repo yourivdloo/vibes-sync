@@ -33,7 +33,6 @@ import java.net.URL
  */
 object Updater {
     private const val REPO = "yourivdloo/vibes-sync"
-    private const val CHECK_EVERY_MS = 60 * 60_000L
 
     data class Update(val code: Long, val name: String, val url: String, val size: Long, val notes: String)
 
@@ -47,16 +46,13 @@ object Updater {
 
     val state = MutableStateFlow<State>(State.Idle)
     private val main = Handler(Looper.getMainLooper())
-    private var lastCheck = 0L
     /** Op "Later" getikt: deze versie niet nog eens vragen tot de app opnieuw start. */
     private var skipped = -1L
 
     private fun current(ctx: Context): Long = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
 
     fun check(ctx: Context) {
-        val now = System.currentTimeMillis()
-        if (now - lastCheck < CHECK_EVERY_MS || state.value != State.Idle) return
-        lastCheck = now
+        if (state.value != State.Idle) return
         val app = ctx.applicationContext
         Thread {
             val u = runCatching { latest() }.getOrNull() ?: return@Thread
