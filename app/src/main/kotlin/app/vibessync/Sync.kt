@@ -106,16 +106,22 @@ data class Preview(
     val failed: String? = null,
 )
 
-/** Songteksten aanvullen voor de nummers in een playlistmap. */
+/** De songteksten van de nummers in een playlistmap. */
 data class LyricsRun(
     val listId: String,
-    val total: Int,
-    val done: Int = 0,
+    val total: Int = 0,
+    /** Hoeveel nummers er al bekeken zijn (alleen op de telefoon, gaat snel). */
+    val checked: Int = 0,
+    /** Klaar met kijken: [has] en [missing] kloppen. */
+    val known: Boolean = false,
+    /** Hoeveel nummers zonder songtekst nog bij LRCLIB opgezocht worden. */
+    val searching: Int = 0,
     /** Hoeveel nummers nu een songtekst hebben. */
     val has: Int = 0,
+    /** Nummers (Spotify-uri) waarvoor niets te vinden was. */
+    val missing: List<String> = emptyList(),
     val added: Int = 0,
     val over: Boolean = false,
-    val at: Long = 0,
 )
 
 data class SyncUi(
@@ -150,7 +156,8 @@ data class SyncUi(
     val cached: Boolean = false,
     /** Android mag de app op de achtergrond starten (nodig voor elke nacht bijwerken). */
     val backgroundAllowed: Boolean = true,
-    val lyrics: LyricsRun? = null,
+    /** Per playlist (Spotify-id). */
+    val lyrics: Map<String, LyricsRun> = emptyMap(),
     val log: List<String> = emptyList(),
 )
 
@@ -634,6 +641,7 @@ class Sync(private val ctx: Context) {
         val d = Store.diff(p, _ui.value.folders)
         _ui.update { it.copy(live = it.live + (f.name to Live(p.tracks.size, d.missing.size, p.maybeCapped, p.name, p.cover))) }
         saveSoon()
+        homeLyrics(f, p)
     }
 
     /**
@@ -969,79 +977,120 @@ class Sync(private val ctx: Context) {
 
     data class LyricsCount(val total: Int, val has: Int, val added: Int)
 
+    /** Playlists waarvoor nu songteksten bekeken worden; twee keer tegelijk heeft geen zin. */
+    private val lyricsBusy = java.util.Collections.synchronizedSet(HashSet<String>())
+    /** Op het startscherm gaan de playlists één voor één, op de achtergrond. */
+    private val homeLyricsLock = Mutex()
+
+    private fun setLyrics(id: String, f: (LyricsRun) -> LyricsRun) =
+        _ui.update { s -> s.copy(lyrics = s.lyrics + (id to f(s.lyrics[id] ?: LyricsRun(id)))) }
+
     /**
-     * Vult de songteksten aan van de nummers in [folder] die bij [list] horen: nummers zonder
-     * songtekst krijgen er een, nummers met alleen gewone tekst krijgen de getimede versie erbij
-     * als LRCLIB die heeft. Een bestaande songtekst wordt nooit vervangen of weggehaald.
+     * Vult de songteksten aan van de nummers in [folder] die bij [list] horen.
+     *
+     * Eerst alleen op de telefoon kijken welke nummers er een hebben (wat al bekeken is, staat
+     * onthouden; dat gaat dus meteen). Daarna pas LRCLIB, en alleen voor nummers zónder songtekst
+     * die de laatste [LYRICS_RETRY_DAYS] dagen niet al opgezocht zijn. Met [upgrade] (alleen 's nachts)
+     * krijgen nummers met gewone tekst ook nog de getimede versie als LRCLIB die heeft.
+     * Een bestaande songtekst wordt nooit vervangen of weggehaald.
      */
-    private suspend fun fillLyrics(t: Tree, list: SpPlaylist, folder: LocalFolder, deadline: Long, onProgress: (Int, Int, Int) -> Unit = { _, _, _ -> }): LyricsCount =
-        lyricsLock.withLock {
+    private suspend fun fillLyrics(t: Tree, list: SpPlaylist, folder: LocalFolder, deadline: Long, upgrade: Boolean = false): LyricsCount {
+        val id = list.id
+        if (!lyricsBusy.add(id)) return LyricsCount(0, 0, 0)
+        try {
             val items = list.tracks.distinctBy { it.uri }.mapNotNull { tr -> Store.fileFor(folder, tr)?.docId?.let { tr to it } }.distinctBy { it.second }
             val now = System.currentTimeMillis()
             val retry = LYRICS_RETRY_DAYS * 86_400_000L
-            var has = 0; var added = 0
-            items.forEachIndexed { i, (tr, docId) ->
-                onProgress(i, items.size, has)
+            setLyrics(id) { LyricsRun(id, total = items.size, added = it.added) }
+
+            // 1. Kijken, zonder internet.
+            val state = HashMap<String, Id3.LyricsState>()
+            val searchedAt = HashMap<String, Long>()
+            items.forEachIndexed { i, (_, docId) ->
+                if (i % 10 == 0) setLyrics(id) { it.copy(checked = i) }
                 val memo = lyricsMemo.getString(docId, null)
-                val memoAt = memo?.substringAfter(':', "")?.toLongOrNull() ?: 0L
-                when {
-                    memo == "S" -> { has++; return@forEachIndexed }
-                    memo != null && now - memoAt < retry -> { if (memo.startsWith("P")) has++; return@forEachIndexed }
-                    System.currentTimeMillis() > deadline -> return@forEachIndexed
+                val st = when {
+                    memo == "S" -> Id3.LyricsState.SYNCED
+                    memo != null -> if (memo.startsWith("P")) Id3.LyricsState.PLAIN else Id3.LyricsState.NONE
+                    else -> {
+                        val read = runCatching { t.readTag(docId) }.getOrNull()?.let { Id3.lyricsState(it) } ?: Id3.LyricsState.NONE
+                        // Nog nooit opgezocht: tijd 0.
+                        lyricsMemo.edit().putString(docId, when (read) { Id3.LyricsState.SYNCED -> "S"; Id3.LyricsState.PLAIN -> "P:0"; else -> "N:0" }).apply()
+                        read
+                    }
                 }
-                try {
-                    val tag = t.readTag(docId) ?: return@forEachIndexed
-                    val state = Id3.lyricsState(tag)
-                    if (state == Id3.LyricsState.SYNCED) {
-                        lyricsMemo.edit().putString(docId, "S").apply(); has++; return@forEachIndexed
-                    }
-                    val album = if (list.kind == Kind.ALBUM) list.name else null
-                    val found = Lrclib.find(tr.title, tr.artist, album, tr.durationMs)
-                    delay(250) // LRCLIB is gratis; niet te snel achter elkaar
-                    val upgrade = found != null && (state == Id3.LyricsState.NONE || found.synced.isNotEmpty())
-                    if (upgrade) {
-                        val bytes = t.readBytes(docId) ?: return@forEachIndexed
-                        // Kijk in het hele bestand nog een keer, voor het geval het intussen veranderde.
-                        val fresh = Id3.lyricsState(bytes)
-                        if (fresh == Id3.LyricsState.SYNCED) { lyricsMemo.edit().putString(docId, "S").apply(); has++; return@forEachIndexed }
-                        val out = Id3.addLyrics(bytes, found!!, onlySynced = fresh == Id3.LyricsState.PLAIN)
-                        if (out != null) {
-                            t.overwrite(docId, out, bytes)
-                            added++; has++
-                            log("songtekst toegevoegd: ${folder.name}/${tr.title}" + if (found.synced.isNotEmpty()) " (getimed)" else "")
-                            val synced = found.synced.isNotEmpty()
-                            lyricsMemo.edit().putString(docId, if (synced) "S" else "P:$now").apply()
-                            return@forEachIndexed
+                state[docId] = st
+                searchedAt[docId] = memo?.substringAfter(':', "")?.toLongOrNull() ?: 0L
+            }
+            fun missing() = items.filter { state[it.second] == Id3.LyricsState.NONE }.map { it.first.uri }
+            val toSearch = items.filter { (_, d) ->
+                state[d] != Id3.LyricsState.SYNCED && now - (searchedAt[d] ?: 0L) >= retry &&
+                    (state[d] == Id3.LyricsState.NONE || upgrade)
+            }.sortedBy { state[it.second] != Id3.LyricsState.NONE } // eerst de nummers zonder
+            val noneToSearch = toSearch.count { state[it.second] == Id3.LyricsState.NONE }
+            setLyrics(id) {
+                it.copy(checked = items.size, known = true, has = items.size - missing().size, missing = missing(), searching = noneToSearch)
+            }
+
+            // 2. Opzoeken.
+            var added = 0
+            var left = noneToSearch
+            if (toSearch.isNotEmpty()) lyricsLock.withLock {
+                for ((tr, docId) in toSearch) {
+                    if (System.currentTimeMillis() > deadline) break
+                    val was = state[docId]
+                    try {
+                        val album = if (list.kind == Kind.ALBUM) list.name else null
+                        val found = Lrclib.find(tr.title, tr.artist, album, tr.durationMs)
+                        delay(250) // LRCLIB is gratis; niet te snel achter elkaar
+                        var st = was ?: Id3.LyricsState.NONE
+                        if (found != null && (st == Id3.LyricsState.NONE || found.synced.isNotEmpty())) {
+                            val bytes = t.readBytes(docId)
+                            if (bytes != null) {
+                                val fresh = Id3.lyricsState(bytes)
+                                if (fresh == Id3.LyricsState.SYNCED) st = fresh
+                                else Id3.addLyrics(bytes, found, onlySynced = fresh == Id3.LyricsState.PLAIN)?.let { out ->
+                                    t.overwrite(docId, out, bytes)
+                                    added++
+                                    st = if (found.synced.isNotEmpty()) Id3.LyricsState.SYNCED else Id3.LyricsState.PLAIN
+                                    log("songtekst toegevoegd: ${folder.name}/${tr.title}" + if (found.synced.isNotEmpty()) " (getimed)" else "")
+                                }
+                            }
                         }
+                        state[docId] = st
+                        lyricsMemo.edit().putString(docId, when (st) { Id3.LyricsState.SYNCED -> "S"; Id3.LyricsState.PLAIN -> "P:$now"; else -> "N:$now" }).apply()
+                    } catch (e: Throwable) {
+                        log("songtekst '${tr.title}': ${e.message}")
                     }
-                    if (state == Id3.LyricsState.PLAIN) has++
-                    lyricsMemo.edit().putString(docId, (if (state == Id3.LyricsState.PLAIN) "P:" else "N:") + now).apply()
-                } catch (e: Throwable) {
-                    log("songtekst '${tr.title}': ${e.message}")
+                    if (was == Id3.LyricsState.NONE) left--
+                    val m = missing()
+                    setLyrics(id) { it.copy(has = items.size - m.size, missing = m, searching = left.coerceAtLeast(0), added = added) }
                 }
             }
-            onProgress(items.size, items.size, has)
-            LyricsCount(items.size, has, added)
+            val m = missing()
+            setLyrics(id) { it.copy(has = items.size - m.size, missing = m, searching = 0, added = added, over = true) }
+            if (added > 0) log("songteksten '${folder.name}': $added toegevoegd, ${items.size - m.size} van ${items.size} hebben er nu een")
+            return LyricsCount(items.size, items.size - m.size, added)
+        } finally {
+            lyricsBusy.remove(id)
         }
+    }
 
-    /**
-     * Vanzelf bij het openen van een playlist (als de lijst bijgewerkt is), net als het kijken
-     * wat er nieuw is. Hooguit eens per tien minuten per playlist.
-     */
+    /** Bij het openen van een playlist (als de lijst bijgewerkt is), net als het kijken wat er nieuw is. */
     fun autoLyrics() {
         val p = _ui.value.preview ?: return
         if (p.stale || p.failed != null) return
         val t = tree ?: return
         val folder = p.diff.target.folder ?: return
-        val last = _ui.value.lyrics?.takeIf { it.listId == p.list.id }
-        if (last != null && (!last.over || System.currentTimeMillis() - last.at < 10 * 60_000L)) return
-        _ui.update { it.copy(lyrics = LyricsRun(p.list.id, 0)) }
+        scope.launch { runCatching { fillLyrics(t, p.list, folder, deadline = Long.MAX_VALUE) } }
+    }
+
+    /** Vanaf het startscherm: na het controleren bij Spotify, op de achtergrond en één playlist tegelijk. */
+    private fun homeLyrics(f: LocalFolder, p: SpPlaylist) {
+        val t = tree ?: return
+        if (p.kind == Kind.TRACK || f.present == 0) return
         scope.launch {
-            val c = fillLyrics(t, p.list, folder, deadline = Long.MAX_VALUE) { done, total, has ->
-                _ui.update { s -> s.copy(lyrics = s.lyrics?.takeIf { it.listId == p.list.id }?.copy(done = done, total = total, has = has)) }
-            }
-            if (c.added > 0) log("songteksten '${folder.name}': ${c.added} toegevoegd, ${c.has} van ${c.total} hebben er nu een")
-            _ui.update { s -> s.copy(lyrics = s.lyrics?.takeIf { it.listId == p.list.id }?.copy(done = c.total, total = c.total, has = c.has, added = c.added, over = true, at = System.currentTimeMillis())) }
+            homeLyricsLock.withLock { runCatching { fillLyrics(t, p, f, deadline = Long.MAX_VALUE) } }
         }
     }
 
@@ -1264,7 +1313,7 @@ class Sync(private val ctx: Context) {
             }
             // Songteksten aanvullen van wat er al stond (nieuwe downloads krijgen er vanzelf een).
             if (System.currentTimeMillis() < deadline) {
-                runCatching { fillLyrics(t, p, f, deadline) }.getOrNull()?.takeIf { it.added > 0 }?.let { lyricsAdded += it.added }
+                runCatching { fillLyrics(t, p, f, deadline, upgrade = true) }.getOrNull()?.takeIf { it.added > 0 }?.let { lyricsAdded += it.added }
             }
             if (d.missing.isEmpty()) continue
             log("nacht: ${f.name}: ${d.missing.size} nieuw")

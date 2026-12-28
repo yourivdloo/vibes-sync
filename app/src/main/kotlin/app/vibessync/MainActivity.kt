@@ -839,26 +839,44 @@ private fun PreviewView(p: Preview, ui: SyncUi, sync: Sync, onPickRoot: () -> Un
                     onChange = { on -> if (on) onAllowBackground { sync.setAuto(true) } else sync.setAuto(false) },
                 )
             }
-            // Songteksten gaan vanzelf: bij het openen (als de lijst bijgewerkt is) en elke nacht.
-            // Hier alleen de stand, op dezelfde manier als "nieuw" en "al aanwezig".
+            // Songteksten gaan vanzelf: bij het openen, vanaf het startscherm en elke nacht.
+            // Hier alleen de stand, en welke nummers er (nog) geen hebben.
             if (d.target.folder != null && d.present.isNotEmpty()) {
                 LaunchedEffect(list.id, p.stale, d.target.folder.docId) { sync.autoLyrics() }
-                val lr = ui.lyrics?.takeIf { it.listId == list.id }
+                val lr = ui.lyrics[list.id]
+                var showAll by remember(list.id) { mutableStateOf(false) }
                 Line()
                 Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(end = 12.dp)) {
                         Text("Songteksten", color = Color.White, fontSize = 15.sp)
                         Text(
                             when {
-                                lr == null || lr.total == 0 && !lr.over -> "Kijken welke nummers er een hebben…"
-                                !lr.over -> "Zoeken · ${lr.done} van ${lr.total}"
-                                lr.has == lr.total -> "Alle ${lr.total} nummers hebben een songtekst"
-                                else -> "${lr.has} van ${lr.total} hebben er een · de rest probeert hij later nog eens"
-                            } + if (lr != null && lr.over && lr.added > 0) " · ${lr.added} net toegevoegd" else "",
+                                lr == null || !lr.known -> if (lr != null && lr.total > 0) "Kijken · ${lr.checked} van ${lr.total}" else "Kijken…"
+                                lr.searching > 0 -> "${lr.has} van ${lr.total} hebben er een · zoeken naar ${lr.searching}"
+                                lr.missing.isEmpty() -> "Alle ${lr.total} nummers hebben een songtekst"
+                                else -> "${lr.has} van ${lr.total} hebben er een"
+                            } + if (lr != null && lr.added > 0) " · ${lr.added} net toegevoegd" else "",
                             color = TextDim, fontSize = 12.sp,
                         )
                     }
-                    if (lr != null && !lr.over) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    if (lr == null || !lr.known || lr.searching > 0) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                }
+                // Waarvoor niets te vinden was (pas als het zoeken klaar is, anders springt het lijstje).
+                if (lr != null && lr.known && lr.searching == 0 && lr.missing.isNotEmpty()) {
+                    val byUri = list.tracks.associateBy { it.uri }
+                    val names = lr.missing.mapNotNull { byUri[it] }
+                    Text("Geen songtekst gevonden", color = TextDim, fontSize = 12.sp, modifier = Modifier.padding(bottom = 4.dp))
+                    (if (showAll) names else names.take(5)).forEach { tr ->
+                        Text(
+                            "${tr.title} · ${tr.artist}", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 3.dp),
+                        )
+                    }
+                    if (names.size > 5 && !showAll) Text(
+                        "Nog ${names.size - 5} tonen", color = Accent, fontSize = 13.sp,
+                        modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { showAll = true }.padding(vertical = 6.dp),
+                    )
+                    Spacer(Modifier.height(8.dp))
                 }
             }
             }
