@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Waar de app zijn eigen update neerzet, zodat Android's installer erbij kan. -->
+<paths>
+    <cache-path name="update" path="update/" />
+</paths>

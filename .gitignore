@@ -1,0 +1,17 @@
+# Bouwen en IDE
+build/
+.gradle/
+.kotlin/
+.idea/
+*.iml
+local.properties
+captures/
+*.apk
+*.aab
+
+# Sleutels horen nooit in git
+*.keystore
+*.jks
+
+# Persoonlijke notities
+VOLGENDE-KEER.md
