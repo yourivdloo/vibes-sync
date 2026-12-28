@@ -11,7 +11,7 @@ object Id3 {
      */
     fun write(
         file: File, title: String, artist: String, album: String?, cover: ByteArray?,
-        lyrics: FoundLyrics? = null, keep: List<Pair<String, ByteArray>> = emptyList(),
+        lyrics: FoundLyrics? = null, keep: List<Pair<String, ByteArray>> = emptyList(), gain: String? = null,
     ) {
         val audio = stripTag(file.readBytes())
         val frames = ByteArrayOutputStream()
@@ -21,6 +21,7 @@ object Id3 {
         if (cover != null && cover.isNotEmpty()) frames.write(picture(cover))
         if (keep.isNotEmpty()) keep.forEach { (id, data) -> frames.write(frame(id, data, 3)) }
         else if (lyrics != null) lyricFrames(lyrics, version = 3).forEach { frames.write(it) }
+        if (gain != null) frames.write(gainFrame(gain, 3))
         val body = frames.toByteArray()
 
         val tmp = File(file.parentFile, file.name + ".tag")
@@ -112,6 +113,50 @@ object Id3 {
         out.write(audio)
         return out.toByteArray()
     }
+
+    const val GAIN_KEY = "REPLAYGAIN_TRACK_GAIN"
+
+    /** Staat er al een ReplayGain-waarde in de tag. */
+    fun hasGain(b: ByteArray): Boolean {
+        val tf = tagFrames(b) ?: return false
+        return tf.frames.any { f ->
+            f.id == "TXXX" && f.size > 1 && txxxKey(b, f.data, f.size).equals(GAIN_KEY, ignoreCase = true)
+        }
+    }
+
+    private fun txxxKey(b: ByteArray, data: Int, size: Int): String {
+        val enc = b[data].toInt()
+        val raw = b.copyOfRange(data + 1, data + size)
+        return when (enc) {
+            1, 2 -> {
+                var end = 0
+                while (end + 1 < raw.size && !(raw[end].toInt() == 0 && raw[end + 1].toInt() == 0)) end += 2
+                String(raw, 0, end, if (enc == 1) Charsets.UTF_16 else Charsets.UTF_16BE)
+            }
+            else -> String(raw, 0, raw.indexOf(0).let { if (it < 0) raw.size else it }, if (enc == 3) Charsets.UTF_8 else Charsets.ISO_8859_1)
+        }
+    }
+
+    /** Dezelfde mp3 met de ReplayGain-waarde erbij; null als het niet veilig kan. */
+    fun addGain(b: ByteArray, gain: String): ByteArray? {
+        val hasTag = b.size >= 10 && b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte()
+        val tf = if (hasTag) tagFrames(b) ?: return null else null
+        val version = tf?.version ?: 3
+        val body = ByteArrayOutputStream()
+        tf?.let { body.write(b, it.start, it.end - it.start) }
+        body.write(gainFrame(gain, version))
+        val bytes = body.toByteArray()
+        val audio = if (hasTag) stripTag(b) else b
+        val out = ByteArrayOutputStream(bytes.size + audio.size + 10)
+        out.write(byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), version.toByte(), 0, 0))
+        out.write(syncsafe(bytes.size))
+        out.write(bytes)
+        out.write(audio)
+        return out.toByteArray()
+    }
+
+    private fun gainFrame(gain: String, version: Int) =
+        frame("TXXX", byteArrayOf(0) + GAIN_KEY.toByteArray(Charsets.ISO_8859_1) + byteArrayOf(0) + gain.toByteArray(Charsets.ISO_8859_1), version)
 
     /** Waar de frames in de tag staan (zonder opvulling) en welke er zijn. */
     private class Frame(val id: String, val data: Int, val size: Int)

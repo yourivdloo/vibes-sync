@@ -1076,13 +1076,50 @@ class Sync(private val ctx: Context) {
         }
     }
 
+    /**
+     * Zet de ReplayGain-waarde in nummers die er nog geen hebben (van voor deze versie, of van spotDL),
+     * zodat Vibes MP3 elk nummer meteen op het goede volume begint. Eén keer per bestand.
+     */
+    private val gainMemo = ctx.getSharedPreferences("gain", Context.MODE_PRIVATE)
+
+    private suspend fun fillGain(t: Tree, list: SpPlaylist, folder: LocalFolder, deadline: Long): Int {
+        val items = list.tracks.mapNotNull { Store.fileFor(folder, it)?.docId }.distinct().filter { !gainMemo.contains(it) }
+        if (items.isEmpty()) return 0
+        var added = 0
+        val tmp = File(ctx.cacheDir, "gain.mp3")
+        for (docId in items) {
+            if (System.currentTimeMillis() > deadline) break
+            lyricsLock.withLock {
+                try {
+                    val tag = t.readTag(docId)
+                    if (tag != null && Id3.hasGain(tag)) { gainMemo.edit().putString(docId, "G").apply(); return@withLock }
+                    val bytes = t.readBytes(docId) ?: return@withLock
+                    tmp.writeBytes(bytes)
+                    val gain = Gain.measure(tmp)?.let(Gain::tagValue)
+                    val out = gain?.let { Id3.addGain(bytes, it) }
+                    if (out != null) { t.overwrite(docId, out, bytes); added++ }
+                    gainMemo.edit().putString(docId, if (out != null) "G" else "F").apply()
+                } catch (e: Throwable) {
+                    log("volume meten: ${e.message}")
+                } finally {
+                    tmp.delete()
+                }
+            }
+        }
+        if (added > 0) log("volume '${folder.name}': $added nummers gemeten")
+        return added
+    }
+
     /** Bij het openen van een playlist (als de lijst bijgewerkt is), net als het kijken wat er nieuw is. */
     fun autoLyrics() {
         val p = _ui.value.preview ?: return
         if (p.stale || p.failed != null) return
         val t = tree ?: return
         val folder = p.diff.target.folder ?: return
-        scope.launch { runCatching { fillLyrics(t, p.list, folder, deadline = Long.MAX_VALUE) } }
+        scope.launch {
+            runCatching { fillLyrics(t, p.list, folder, deadline = Long.MAX_VALUE) }
+            runCatching { fillGain(t, p.list, folder, deadline = Long.MAX_VALUE) }
+        }
     }
 
     /** Vanaf het startscherm: na het controleren bij Spotify, op de achtergrond en één playlist tegelijk. */
@@ -1090,7 +1127,10 @@ class Sync(private val ctx: Context) {
         val t = tree ?: return
         if (p.kind == Kind.TRACK || f.present == 0) return
         scope.launch {
-            homeLyricsLock.withLock { runCatching { fillLyrics(t, p, f, deadline = Long.MAX_VALUE) } }
+            homeLyricsLock.withLock {
+                runCatching { fillLyrics(t, p, f, deadline = Long.MAX_VALUE) }
+                runCatching { fillGain(t, p, f, deadline = Long.MAX_VALUE) }
+            }
         }
     }
 
@@ -1314,6 +1354,7 @@ class Sync(private val ctx: Context) {
             // Songteksten aanvullen van wat er al stond (nieuwe downloads krijgen er vanzelf een).
             if (System.currentTimeMillis() < deadline) {
                 runCatching { fillLyrics(t, p, f, deadline, upgrade = true) }.getOrNull()?.takeIf { it.added > 0 }?.let { lyricsAdded += it.added }
+                runCatching { fillGain(t, p, f, deadline) }
             }
             if (d.missing.isEmpty()) continue
             log("nacht: ${f.name}: ${d.missing.size} nieuw")
@@ -1528,7 +1569,8 @@ class Sync(private val ctx: Context) {
                 tr.readTag(task.replace.docId!!)?.let { Id3.lyricFramesOf(it) }.orEmpty()
             } else emptyList()
             if (keep.isNotEmpty()) log("songtekst van de vorige versie meegenomen voor '${t.title}'")
-            Id3.write(mp3, t.title, t.artist, album, cover, lyrics, keep)
+            val gain = runCatching { Gain.measure(mp3) }.getOrNull()?.let(Gain::tagValue)
+            Id3.write(mp3, t.title, t.artist, album, cover, lyrics, keep, gain)
             val written = tr.putFile(task.folderId, fileName, mp3, task.replace)
             mp3.delete()
             return if (written) {
