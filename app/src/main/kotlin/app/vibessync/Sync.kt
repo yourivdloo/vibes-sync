@@ -106,19 +106,14 @@ data class Preview(
     val failed: String? = null,
 )
 
-/** De songteksten van de nummers in een playlistmap. */
 data class LyricsRun(
     val listId: String,
     val total: Int = 0,
-    /** Hoeveel nummers er al bekeken zijn (alleen op de telefoon, gaat snel). */
     val checked: Int = 0,
-    /** Klaar met kijken: [has] en [missing] kloppen. */
     val known: Boolean = false,
-    /** Hoeveel nummers zonder songtekst nog bij LRCLIB opgezocht worden. */
     val searching: Int = 0,
     /** Hoeveel nummers nu een songtekst hebben. */
     val has: Int = 0,
-    /** Nummers (Spotify-uri) waarvoor niets te vinden was. */
     val missing: List<String> = emptyList(),
     val added: Int = 0,
     val over: Boolean = false,
@@ -156,7 +151,6 @@ data class SyncUi(
     val cached: Boolean = false,
     /** Android mag de app op de achtergrond starten (nodig voor elke nacht bijwerken). */
     val backgroundAllowed: Boolean = true,
-    /** Per playlist (Spotify-id). */
     val lyrics: Map<String, LyricsRun> = emptyMap(),
     val log: List<String> = emptyList(),
 )
@@ -977,9 +971,7 @@ class Sync(private val ctx: Context) {
 
     data class LyricsCount(val total: Int, val has: Int, val added: Int)
 
-    /** Playlists waarvoor nu songteksten bekeken worden; twee keer tegelijk heeft geen zin. */
     private val lyricsBusy = java.util.Collections.synchronizedSet(HashSet<String>())
-    /** Op het startscherm gaan de playlists één voor één, op de achtergrond. */
     private val homeLyricsLock = Mutex()
 
     private fun setLyrics(id: String, f: (LyricsRun) -> LyricsRun) =
@@ -1003,7 +995,6 @@ class Sync(private val ctx: Context) {
             val retry = LYRICS_RETRY_DAYS * 86_400_000L
             setLyrics(id) { LyricsRun(id, total = items.size, added = it.added) }
 
-            // 1. Kijken, zonder internet.
             val state = HashMap<String, Id3.LyricsState>()
             val searchedAt = HashMap<String, Long>()
             items.forEachIndexed { i, (_, docId) ->
@@ -1014,7 +1005,6 @@ class Sync(private val ctx: Context) {
                     memo != null -> if (memo.startsWith("P")) Id3.LyricsState.PLAIN else Id3.LyricsState.NONE
                     else -> {
                         val read = runCatching { t.readTag(docId) }.getOrNull()?.let { Id3.lyricsState(it) } ?: Id3.LyricsState.NONE
-                        // Nog nooit opgezocht: tijd 0.
                         lyricsMemo.edit().putString(docId, when (read) { Id3.LyricsState.SYNCED -> "S"; Id3.LyricsState.PLAIN -> "P:0"; else -> "N:0" }).apply()
                         read
                     }
@@ -1026,13 +1016,12 @@ class Sync(private val ctx: Context) {
             val toSearch = items.filter { (_, d) ->
                 state[d] != Id3.LyricsState.SYNCED && now - (searchedAt[d] ?: 0L) >= retry &&
                     (state[d] == Id3.LyricsState.NONE || upgrade)
-            }.sortedBy { state[it.second] != Id3.LyricsState.NONE } // eerst de nummers zonder
+            }.sortedBy { state[it.second] != Id3.LyricsState.NONE }
             val noneToSearch = toSearch.count { state[it.second] == Id3.LyricsState.NONE }
             setLyrics(id) {
                 it.copy(checked = items.size, known = true, has = items.size - missing().size, missing = missing(), searching = noneToSearch)
             }
 
-            // 2. Opzoeken.
             var added = 0
             var left = noneToSearch
             if (toSearch.isNotEmpty()) lyricsLock.withLock {
@@ -1042,7 +1031,7 @@ class Sync(private val ctx: Context) {
                     try {
                         val album = if (list.kind == Kind.ALBUM) list.name else null
                         val found = Lrclib.find(tr.title, tr.artist, album, tr.durationMs)
-                        delay(250) // LRCLIB is gratis; niet te snel achter elkaar
+                        delay(250)
                         var st = was ?: Id3.LyricsState.NONE
                         if (found != null && (st == Id3.LyricsState.NONE || found.synced.isNotEmpty())) {
                             val bytes = t.readBytes(docId)
@@ -1110,7 +1099,6 @@ class Sync(private val ctx: Context) {
         return added
     }
 
-    /** Bij het openen van een playlist (als de lijst bijgewerkt is), net als het kijken wat er nieuw is. */
     fun autoLyrics() {
         val p = _ui.value.preview ?: return
         if (p.stale || p.failed != null) return
@@ -1122,7 +1110,6 @@ class Sync(private val ctx: Context) {
         }
     }
 
-    /** Vanaf het startscherm: na het controleren bij Spotify, op de achtergrond en één playlist tegelijk. */
     private fun homeLyrics(f: LocalFolder, p: SpPlaylist) {
         val t = tree ?: return
         if (p.kind == Kind.TRACK || f.present == 0) return

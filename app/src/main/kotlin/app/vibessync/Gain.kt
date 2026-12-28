@@ -19,7 +19,6 @@ object Gain {
 
     fun tagValue(lufs: Double) = String.format(Locale.US, "%.2f dB", REFERENCE_LUFS - lufs)
 
-    /** Meet een nummer: decodeert [SNIPPETS] stukjes (of alles, bij een kort nummer). */
     fun measure(file: java.io.File): Double? {
         val ex = MediaExtractor()
         try {

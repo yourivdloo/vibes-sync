@@ -839,8 +839,6 @@ private fun PreviewView(p: Preview, ui: SyncUi, sync: Sync, onPickRoot: () -> Un
                     onChange = { on -> if (on) onAllowBackground { sync.setAuto(true) } else sync.setAuto(false) },
                 )
             }
-            // Songteksten gaan vanzelf: bij het openen, vanaf het startscherm en elke nacht.
-            // Hier alleen de stand, en welke nummers er (nog) geen hebben.
             if (d.target.folder != null && d.present.isNotEmpty()) {
                 LaunchedEffect(list.id, p.stale, d.target.folder.docId) { sync.autoLyrics() }
                 val lr = ui.lyrics[list.id]
@@ -861,7 +859,6 @@ private fun PreviewView(p: Preview, ui: SyncUi, sync: Sync, onPickRoot: () -> Un
                     }
                     if (lr == null || !lr.known || lr.searching > 0) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 }
-                // Waarvoor niets te vinden was (pas als het zoeken klaar is, anders springt het lijstje).
                 if (lr != null && lr.known && lr.searching == 0 && lr.missing.isNotEmpty()) {
                     val byUri = list.tracks.associateBy { it.uri }
                     val names = lr.missing.mapNotNull { byUri[it] }

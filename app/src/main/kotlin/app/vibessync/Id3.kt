@@ -116,7 +116,6 @@ object Id3 {
 
     const val GAIN_KEY = "REPLAYGAIN_TRACK_GAIN"
 
-    /** Staat er al een ReplayGain-waarde in de tag. */
     fun hasGain(b: ByteArray): Boolean {
         val tf = tagFrames(b) ?: return false
         return tf.frames.any { f ->
@@ -137,7 +136,6 @@ object Id3 {
         }
     }
 
-    /** Dezelfde mp3 met de ReplayGain-waarde erbij; null als het niet veilig kan. */
     fun addGain(b: ByteArray, gain: String): ByteArray? {
         val hasTag = b.size >= 10 && b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte()
         val tf = if (hasTag) tagFrames(b) ?: return null else null
