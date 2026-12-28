@@ -619,6 +619,7 @@ class Sync(private val ctx: Context) {
                     val cached = cachedList(f, maxAgeMs)
                     if (cached != null) updateLive(f, cached) else checkLive(f)
                 }
+                homeLoose(folders)
             } catch (e: Throwable) {
                 log("hoofdmap lezen mislukt: $e")
                 _ui.update { it.copy(scanning = false, error = "Kan de hoofdmap niet lezen. Kies hem opnieuw.") }
@@ -987,10 +988,15 @@ class Sync(private val ctx: Context) {
      * Een bestaande songtekst wordt nooit vervangen of weggehaald.
      */
     private suspend fun fillLyrics(t: Tree, list: SpPlaylist, folder: LocalFolder, deadline: Long, upgrade: Boolean = false): LyricsCount {
-        val id = list.id
+        val items = list.tracks.distinctBy { it.uri }.mapNotNull { tr -> Store.fileFor(folder, tr)?.docId?.let { tr to it } }.distinctBy { it.second }
+        return fillLyricsFor(t, list.id, folder.name, items, if (list.kind == Kind.ALBUM) list.name else null, deadline, upgrade)
+    }
+
+    private suspend fun fillLyricsFor(
+        t: Tree, id: String, label: String, items: List<Pair<SpTrack, String>>, album: String?, deadline: Long, upgrade: Boolean,
+    ): LyricsCount {
         if (!lyricsBusy.add(id)) return LyricsCount(0, 0, 0)
         try {
-            val items = list.tracks.distinctBy { it.uri }.mapNotNull { tr -> Store.fileFor(folder, tr)?.docId?.let { tr to it } }.distinctBy { it.second }
             val now = System.currentTimeMillis()
             val retry = LYRICS_RETRY_DAYS * 86_400_000L
             setLyrics(id) { LyricsRun(id, total = items.size, added = it.added) }
@@ -1029,7 +1035,6 @@ class Sync(private val ctx: Context) {
                     if (System.currentTimeMillis() > deadline) break
                     val was = state[docId]
                     try {
-                        val album = if (list.kind == Kind.ALBUM) list.name else null
                         val found = Lrclib.find(tr.title, tr.artist, album, tr.durationMs)
                         delay(250)
                         var st = was ?: Id3.LyricsState.NONE
@@ -1042,7 +1047,7 @@ class Sync(private val ctx: Context) {
                                     t.overwrite(docId, out, bytes)
                                     added++
                                     st = if (found.synced.isNotEmpty()) Id3.LyricsState.SYNCED else Id3.LyricsState.PLAIN
-                                    log("songtekst toegevoegd: ${folder.name}/${tr.title}" + if (found.synced.isNotEmpty()) " (getimed)" else "")
+                                    log("songtekst toegevoegd: $label/${tr.title}" + if (found.synced.isNotEmpty()) " (getimed)" else "")
                                 }
                             }
                         }
@@ -1058,7 +1063,7 @@ class Sync(private val ctx: Context) {
             }
             val m = missing()
             setLyrics(id) { it.copy(has = items.size - m.size, missing = m, searching = 0, added = added, over = true) }
-            if (added > 0) log("songteksten '${folder.name}': $added toegevoegd, ${items.size - m.size} van ${items.size} hebben er nu een")
+            if (added > 0) log("songteksten '$label': $added toegevoegd, ${items.size - m.size} van ${items.size} hebben er nu een")
             return LyricsCount(items.size, items.size - m.size, added)
         } finally {
             lyricsBusy.remove(id)
@@ -1071,8 +1076,11 @@ class Sync(private val ctx: Context) {
      */
     private val gainMemo = ctx.getSharedPreferences("gain", Context.MODE_PRIVATE)
 
-    private suspend fun fillGain(t: Tree, list: SpPlaylist, folder: LocalFolder, deadline: Long): Int {
-        val items = list.tracks.mapNotNull { Store.fileFor(folder, it)?.docId }.distinct().filter { !gainMemo.contains(it) }
+    private suspend fun fillGain(t: Tree, list: SpPlaylist, folder: LocalFolder, deadline: Long): Int =
+        fillGainFor(t, folder.name, list.tracks.mapNotNull { Store.fileFor(folder, it)?.docId }, deadline)
+
+    private suspend fun fillGainFor(t: Tree, label: String, docIds: List<String>, deadline: Long): Int {
+        val items = docIds.distinct().filter { !gainMemo.contains(it) }
         if (items.isEmpty()) return 0
         var added = 0
         val tmp = File(ctx.cacheDir, "gain.mp3")
@@ -1095,8 +1103,31 @@ class Sync(private val ctx: Context) {
                 }
             }
         }
-        if (added > 0) log("volume '${folder.name}': $added nummers gemeten")
+        if (added > 0) log("volume '$label': $added nummers gemeten")
         return added
+    }
+
+    /**
+     * Alle andere mp3's in de hoofdmap (niet uit een Spotify-playlist, of in een map zonder koppeling):
+     * ook een songtekst en volume, gezocht op titel en artiest uit het bestand. Gaat na de playlists,
+     * dus wat daar al gedaan is wordt overgeslagen.
+     */
+    private suspend fun fillLoose(t: Tree, folders: List<LocalFolder>, deadline: Long) {
+        val files = folders.flatMap { it.files } + runCatching { t.rootFiles() }.getOrDefault(emptyList())
+        val items = files.mapNotNull { f ->
+            val docId = f.docId ?: return@mapNotNull null
+            val base = f.name.substringBeforeLast('.')
+            val title = f.title?.takeIf { it.isNotBlank() && it != base } ?: base.substringAfter(" - ")
+            val artist = f.artist?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: base.substringBefore(" - ", "")
+            if (artist.isBlank() || f.durationMs <= 0) null else SpTrack(title, artist, f.durationMs, "doc:$docId") to docId
+        }
+        runCatching { fillLyricsFor(t, LOOSE, "losse nummers", items, null, deadline, upgrade = false) }
+        runCatching { fillGainFor(t, "losse nummers", files.mapNotNull { it.docId }, deadline) }
+    }
+
+    private fun homeLoose(folders: List<LocalFolder>) {
+        val t = tree ?: return
+        scope.launch { homeLyricsLock.withLock { fillLoose(t, folders, deadline = Long.MAX_VALUE) } }
     }
 
     fun autoLyrics() {
@@ -1361,6 +1392,7 @@ class Sync(private val ctx: Context) {
                 }
             }
         }
+        if (System.currentTimeMillis() < deadline) fillLoose(t, folders, deadline)
         val parts = buildList {
             add(if (downloaded == 0) "niets nieuws" else "$downloaded ${if (downloaded == 1) "nieuw nummer" else "nieuwe nummers"}")
             if (notFound > 0) add("$notFound niet gevonden")
@@ -1590,6 +1622,7 @@ class Sync(private val ctx: Context) {
         private const val FRESH_DAYS = 7
         /** Na hoeveel dagen we een nummer zonder (getimede) songtekst opnieuw proberen bij LRCLIB. */
         private const val LYRICS_RETRY_DAYS = 14
+        private const val LOOSE = "loose"
 
         const val ACTION_FRESH = "app.vibessync.FRESH"
         const val EXTRA_SINCE = "since"

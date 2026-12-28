@@ -378,6 +378,8 @@ class Tree(private val ctx: Context, val root: Uri) {
     /** De muziekbestanden in één map, met tags. Voor de controle vlak voor het downloaden. */
     fun files(folderId: String): List<LocalFile> = audioFiles(children(folderId), folderId, meta(folderId))
 
+    fun rootFiles(): List<LocalFile> = audioFiles(children(), rootId, meta(rootId))
+
 
     fun readText(docId: String): String? =
         cr.openInputStream(uri(docId))?.use { String(it.readBytes(), Charsets.UTF_8) }
